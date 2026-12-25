@@ -9,6 +9,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
     "prisma:generate": "node scripts/prisma-with-env.mjs generate",
     "prisma:validate": "node scripts/prisma-with-env.mjs validate",
     "prisma:migrate": "node scripts/prisma-with-env.mjs migrate dev",

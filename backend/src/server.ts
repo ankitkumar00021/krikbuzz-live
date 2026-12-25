@@ -2,6 +2,7 @@ import http from 'node:http';
 import { createApp } from './app';
 import { env } from './config/env';
 import { checkDatabaseConnection, disconnectDatabase } from './config/prisma';
+import { startDemoSimulator, stopDemoSimulator } from './services/simulator.service';
 import { logger } from './utils/logger';
 import { attachWebSocketServer } from './ws';
 
@@ -14,7 +15,7 @@ async function bootstrap(): Promise<void> {
   const server = http.createServer(app);
   const wss = attachWebSocketServer(server);
 
-  await checkDatabaseConnection();
+  const dbConnected = await checkDatabaseConnection();
 
   server.listen(env.port, () => {
     logger.info('Krikbuzz Live backend server started', {
@@ -24,8 +25,16 @@ async function bootstrap(): Promise<void> {
     });
   });
 
+  if (dbConnected) {
+    await startDemoSimulator();
+  } else {
+    logger.warn('Demo simulator did not start because PostgreSQL is unavailable.');
+  }
+
   const shutdown = (signal: string) => {
     logger.info('Shutdown signal received', { signal });
+
+    stopDemoSimulator();
 
     wss.close(() => {
       logger.info('WebSocket server closed');

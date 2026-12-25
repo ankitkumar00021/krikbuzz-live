@@ -8,8 +8,7 @@ datasource db {
 }
 
 enum UserRole {
-  USER
-  SCORER
+  FAN
   ADMIN
 }
 
@@ -76,7 +75,7 @@ model User {
   username     String        @unique
   passwordHash String
   displayName  String?
-  role         UserRole      @default(USER)
+  role         UserRole      @default(FAN)
   isActive     Boolean       @default(true)
   predictions  Prediction[]
   chatMessages ChatMessage[]
@@ -102,16 +101,24 @@ model Match {
   scheduledAt    DateTime
   startedAt      DateTime?
   endedAt        DateTime?
-  currentInnings Int           @default(1)
-  battingTeam    String?
-  teamAScore     Int           @default(0)
-  teamAWickets   Int           @default(0)
-  teamAOvers     Decimal       @default(0) @db.Decimal(5, 1)
-  teamBScore     Int           @default(0)
-  teamBWickets   Int           @default(0)
-  teamBOvers     Decimal       @default(0) @db.Decimal(5, 1)
-  winnerTeam     String?
-  resultSummary  String?
+  currentInnings  Int           @default(1)
+  maxOvers        Int           @default(20)
+  battingTeam     String?
+  teamAScore      Int           @default(0)
+  teamAWickets    Int           @default(0)
+  teamALegalBalls Int           @default(0)
+  teamAOvers      Decimal       @default(0) @db.Decimal(5, 1)
+  teamAExtras     Int           @default(0)
+  teamBScore      Int           @default(0)
+  teamBWickets    Int           @default(0)
+  teamBLegalBalls Int           @default(0)
+  teamBOvers      Decimal       @default(0) @db.Decimal(5, 1)
+  teamBExtras     Int           @default(0)
+  targetRuns      Int?
+  currentCycle    Int           @default(1)
+  nextSequence    Int           @default(1)
+  winnerTeam      String?
+  resultSummary   String?
   balls          Ball[]
   predictions    Prediction[]
   chatMessages   ChatMessage[]
@@ -127,9 +134,11 @@ model Ball {
   matchId         String
   match           Match      @relation(fields: [matchId], references: [id], onDelete: Cascade)
   innings         Int
+  cycle           Int        @default(1)
   overNumber      Int
   ballNumber      Int
   sequence        Int        @default(1)
+  isLegal         Boolean    @default(true)
   batsmanName     String
   nonStrikerName  String?
   bowlerName      String
@@ -147,7 +156,9 @@ model Ball {
   createdAt       DateTime   @default(now())
   updatedAt       DateTime   @updatedAt
 
-  @@unique([matchId, innings, overNumber, ballNumber, sequence])
+  @@unique([matchId, sequence])
+  @@index([matchId, cycle, sequence])
+  @@index([matchId, sequence])
   @@index([matchId, innings, overNumber])
   @@index([matchId, createdAt])
 }

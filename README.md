@@ -152,6 +152,7 @@ npm run start
 
 ```bash
 npm run typecheck
+npm test
 npm run prisma:validate
 curl http://localhost:4000/api/health
 ```
@@ -161,3 +162,43 @@ Expected health response:
 ```json
 {"status":"ok"}
 ```
+
+## Phase 2 API Endpoints
+
+### Authentication
+- `POST /api/auth/signup` — Register a `FAN` account (`{ email, password, username?, displayName?, name? }`). Public signup forbids `ADMIN` role assignment (`403`). Returns `{ token, user }`.
+- `POST /api/auth/login` — Authenticate (`{ email, password }`). Returns `{ token, user }`.
+
+### Matches & Deliveries
+- `GET /api/matches` — List matches (including mandatory `demo` match) with stats derived strictly from persisted deliveries.
+- `GET /api/matches/:id` — Get single match with derived stats.
+- `GET /api/matches/:id/balls?since=<seq>` — Return all balls for match `:id` with `seq > since`, ordered by `seq` ascending.
+
+### Admin Simulation (`ADMIN` JWT required)
+- `POST /api/matches/:id/simulate` — Requires header `Authorization: Bearer <admin-jwt>`.
+
+Exact request body schema (all fields optional; `{}` generates 1 weighted random cricket delivery):
+
+```json
+{
+  "outcome": "DOT | SINGLE | TWO | THREE | FOUR | SIX | WICKET | WIDE | NO_BALL | BYE | LEG_BYE",
+  "count": 1,
+  "runsScored": 0,
+  "extras": 0,
+  "extraType": "NONE | WIDE | NO_BALL | BYE | LEG_BYE | PENALTY",
+  "isWicket": false,
+  "wicketType": "NONE | BOWLED | CAUGHT | LBW | RUN_OUT | STUMPED | HIT_WICKET | RETIRED_HURT | OBSTRUCTING_FIELD",
+  "dismissedPlayer": "string",
+  "batsmanName": "string",
+  "nonStrikerName": "string",
+  "bowlerName": "string",
+  "commentary": "string",
+  "resetIfCompleted": false
+}
+```
+
+Rules:
+- Provide either `outcome` preset **or** custom delivery fields (`runsScored`, `extras`, `extraType`, `isWicket`, `wicketType`), not both.
+- `count` accepts integers `1..20` (default `1`); custom delivery fields are only permitted when `count` is `1`.
+- Returns `201 Created` with `{ match, balls, latestBall }`.
+
