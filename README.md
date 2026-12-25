@@ -202,3 +202,10 @@ Rules:
 - `count` accepts integers `1..20` (default `1`); custom delivery fields are only permitted when `count` is `1`.
 - Returns `201 Created` with `{ match, balls, latestBall }`.
 
+### Predictions & Leaderboard (Phase 4)
+- `POST /api/matches/:id/predictions` — `FAN` JWT required (`ADMIN` rejected with `403`). Request: `{ innings: 1 | 2, over: 0..maxOvers-1, bucket: "0-5" | "6-10" | "11+" }`. Locked once the first ball of the target over is recorded (`409`).
+- `GET /api/matches/:id/leaderboard` — Returns deterministic match leaderboard sorted by `totalPoints DESC`, `exactPredictions DESC`, `adjacentPredictions DESC`, `displayName ASC`, `userId ASC`.
+
+### Real-Time WebSocket Stream (Phase 3)
+- `ws://localhost:4000/ws?matchId=<id>&since=<seq>` — Replays persisted balls with `seq > since` and transitions gaplessly to live post-commit `{ type: "ball", matchId, seq, ball }` events.
+

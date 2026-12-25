@@ -3,6 +3,10 @@ import { prisma } from '../config/prisma';
 import { matchEventBus } from '../events/matchEventBus';
 import { AppError } from '../utils/AppError';
 import {
+  resolvePredictionsInTransaction,
+  voidCyclePredictionsInTransaction,
+} from './predictionScoring.service';
+import {
   computeNextDeliveryState,
   deriveMatchStats,
   type DeliveryInput,
@@ -353,6 +357,7 @@ export async function recordBallTransaction(
       if (!options.resetIfCompleted) {
         throw new AppError('Match is already completed', 409, 'MATCH_ALREADY_COMPLETED');
       }
+      await voidCyclePredictionsInTransaction(tx, matchId, match.currentCycle);
       activeCycle = match.currentCycle + 1;
       effectiveMatch = { ...effectiveMatch, status: MatchStatus.LIVE };
       ballsInCycle = [];
@@ -399,7 +404,8 @@ export async function recordBallTransaction(
       },
     });
 
-    const derivedAfter = deriveMatchStats(effectiveMatch, [...ballsInCycle, createdBall]);
+    const allCycleBalls = [...ballsInCycle, createdBall];
+    const derivedAfter = deriveMatchStats(effectiveMatch, allCycleBalls);
 
     const updatedMatch = await tx.match.update({
       where: { id: matchId },
@@ -426,6 +432,8 @@ export async function recordBallTransaction(
         endedAt: derivedAfter.status === MatchStatus.COMPLETED ? new Date() : null,
       },
     });
+
+    await resolvePredictionsInTransaction(tx, matchId, activeCycle, derivedAfter, allCycleBalls);
 
     return {
       ball: serializeBall(createdBall),

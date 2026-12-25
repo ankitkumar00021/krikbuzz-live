@@ -58,6 +58,7 @@ enum PredictionType {
 
 enum PredictionStatus {
   PENDING
+  SCORED
   WON
   LOST
   VOID
@@ -169,11 +170,14 @@ model Prediction {
   match          Match            @relation(fields: [matchId], references: [id], onDelete: Cascade)
   userId         String?
   user           User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  cycle          Int              @default(1)
+  innings        Int              @default(1)
   type           PredictionType
   predictedValue String
   confidence     Decimal?         @db.Decimal(5, 4)
   odds           Decimal?         @db.Decimal(8, 2)
   pointsWagered  Int              @default(0)
+  actualRuns     Int?
   pointsAwarded  Int              @default(0)
   status         PredictionStatus @default(PENDING)
   targetOver     Int              @default(0)
@@ -182,7 +186,10 @@ model Prediction {
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
-  @@unique([matchId, userId, type, targetOver])
+  @@unique([matchId, cycle, userId, type, innings, targetOver])
+  @@index([matchId, cycle, status])
+  @@index([matchId, cycle, innings, targetOver, status])
+  @@index([matchId, userId, status])
   @@index([matchId, type, status])
   @@index([userId, createdAt])
 }

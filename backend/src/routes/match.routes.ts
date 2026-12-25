@@ -6,6 +6,10 @@ import {
   handleListMatches,
   handleSimulateMatch,
 } from '../controllers/match.controller';
+import {
+  handleGetLeaderboard,
+  handleSubmitPrediction,
+} from '../controllers/prediction.controller';
 import { authenticate, requireRole } from '../middleware/auth';
 import { validateRequest } from '../middleware/validate';
 import {
@@ -13,6 +17,7 @@ import {
   matchParamsSchema,
   simulateMatchSchema,
 } from '../validators/match.validator';
+import { createPredictionSchema } from '../validators/prediction.validator';
 
 export const matchRouter = Router();
 
@@ -29,4 +34,16 @@ matchRouter.post(
   requireRole(UserRole.ADMIN),
   validateRequest({ params: matchParamsSchema, body: simulateMatchSchema }),
   handleSimulateMatch
+);
+matchRouter.post(
+  '/:id/predictions',
+  authenticate,
+  requireRole(UserRole.FAN),
+  validateRequest({ params: matchParamsSchema, body: createPredictionSchema }),
+  handleSubmitPrediction
+);
+matchRouter.get(
+  '/:id/leaderboard',
+  validateRequest({ params: matchParamsSchema }),
+  handleGetLeaderboard
 );
