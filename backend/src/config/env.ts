@@ -24,6 +24,11 @@ const envSchema = z
     JWT_SECRET: z.string().trim().optional(),
     JWT_EXPIRES_IN: z.string().trim().default('7d'),
     BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(8).max(15).default(12),
+    AI_PROVIDER: z.enum(['groq', 'gemini']).default('groq'),
+    AI_API_KEY: z.string().trim().optional(),
+    AI_MODEL: z.string().trim().optional(),
+    AI_TIMEOUT_MS: z.coerce.number().int().min(500).max(30000).default(5000),
+    AI_MAX_RETRIES: z.coerce.number().int().min(0).max(3).default(1),
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production') {
@@ -64,6 +69,9 @@ const corsOrigins = rawEnv.CORS_ORIGIN.split(',')
   .map((origin) => origin.trim())
   .filter((origin) => origin.length > 0);
 
+const defaultAiModel =
+  rawEnv.AI_PROVIDER === 'gemini' ? 'gemini-2.0-flash' : 'llama-3.1-8b-instant';
+
 export const env = {
   nodeEnv: rawEnv.NODE_ENV,
   isProduction: rawEnv.NODE_ENV === 'production',
@@ -77,4 +85,11 @@ export const env = {
   hasExplicitJwtSecret: Boolean(rawEnv.JWT_SECRET),
   jwtExpiresIn: rawEnv.JWT_EXPIRES_IN,
   bcryptSaltRounds: rawEnv.BCRYPT_SALT_ROUNDS,
+  ai: {
+    provider: rawEnv.AI_PROVIDER,
+    apiKey: rawEnv.AI_API_KEY && rawEnv.AI_API_KEY.length > 0 ? rawEnv.AI_API_KEY : undefined,
+    model: rawEnv.AI_MODEL && rawEnv.AI_MODEL.length > 0 ? rawEnv.AI_MODEL : defaultAiModel,
+    timeoutMs: rawEnv.AI_TIMEOUT_MS,
+    maxRetries: rawEnv.AI_MAX_RETRIES,
+  },
 } as const;

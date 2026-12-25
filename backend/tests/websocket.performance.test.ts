@@ -9,6 +9,7 @@ import { createApp } from '../src/app';
 import { disconnectDatabase, prisma } from '../src/config/prisma';
 import { matchEventBus } from '../src/events/matchEventBus';
 import { recordBallTransaction } from '../src/services/match.service';
+import { flushPendingCommentaryTasks } from '../src/services/ai/commentary.service';
 import { attachWebSocketServer, closeWebSocketServer } from '../src/ws';
 
 interface ClientTracker {
@@ -125,6 +126,7 @@ describe('Phase 3 WebSocket Performance Verification (60 Concurrent Clients)', (
   });
 
   after(async () => {
+    await flushPendingCommentaryTasks();
     await closeWebSocketServer(wss);
     await prisma.match.deleteMany({ where: { id: matchId } });
     await new Promise<void>((resolve, reject) => {

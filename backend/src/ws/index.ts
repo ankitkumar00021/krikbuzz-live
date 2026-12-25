@@ -4,6 +4,7 @@ import {
   matchEventBus,
   type BallBroadcastEvent,
   type MatchEventBus,
+  type MatchStreamEvent,
 } from '../events/matchEventBus';
 import {
   ensureMatchExists,
@@ -33,9 +34,9 @@ interface ClientSession {
   cleanup: () => void;
 }
 
-const serializedEventCache = new WeakMap<BallBroadcastEvent, string>();
+const serializedEventCache = new WeakMap<MatchStreamEvent, string>();
 
-function serializeBallEvent(event: BallBroadcastEvent): string {
+function serializeStreamEvent(event: MatchStreamEvent): string {
   let payload = serializedEventCache.get(event);
   if (!payload) {
     payload = JSON.stringify(event);
@@ -142,6 +143,7 @@ export function attachWebSocketServer(
     const isClosed = (): boolean => phase === 'closed';
     let lastDeliveredSeq = since;
     let bufferedEvents: BallBroadcastEvent[] = [];
+    let pendingAuxEvents: MatchStreamEvent[] = [];
     let reconciling = false;
     let unsubscribe: (() => void) | null = null;
 
@@ -154,6 +156,7 @@ export function attachWebSocketServer(
         }
         phase = 'closed';
         bufferedEvents = [];
+        pendingAuxEvents = [];
         if (unsubscribe) {
           unsubscribe();
           unsubscribe = null;
@@ -164,7 +167,7 @@ export function attachWebSocketServer(
 
     sessions.add(session);
 
-    const safeSendFrame = (payload: string, seq: number): boolean => {
+    const safeSendRaw = (payload: string, onSuccess?: () => void): boolean => {
       if (isClosed() || socket.readyState !== WebSocket.OPEN) {
         return false;
       }
@@ -185,23 +188,27 @@ export function attachWebSocketServer(
           if (err && !isClosed()) {
             logger.warn('WebSocket send failed; cleaning up client', {
               matchId,
-              seq,
               error: err.message,
             });
             session.cleanup();
           }
         });
-        lastDeliveredSeq = seq;
+        onSuccess?.();
         return true;
       } catch (error) {
         logger.warn('WebSocket send threw synchronously; cleaning up client', {
           matchId,
-          seq,
           error: error instanceof Error ? error.message : String(error),
         });
         session.cleanup();
         return false;
       }
+    };
+
+    const safeSendFrame = (payload: string, seq: number): boolean => {
+      return safeSendRaw(payload, () => {
+        lastDeliveredSeq = seq;
+      });
     };
 
     const deliverBallRecord = (ball: SerializedBall): boolean => {
@@ -215,7 +222,16 @@ export function attachWebSocketServer(
       if (event.seq <= lastDeliveredSeq) {
         return true;
       }
-      return safeSendFrame(serializeBallEvent(event), event.seq);
+      return safeSendFrame(serializeStreamEvent(event), event.seq);
+    };
+
+    const flushAuxEvents = (): void => {
+      while (pendingAuxEvents.length > 0 && !isClosed()) {
+        const nextAux = pendingAuxEvents.shift()!;
+        if (!safeSendRaw(serializeStreamEvent(nextAux))) {
+          return;
+        }
+      }
     };
 
     const drainContiguousBuffer = (): boolean => {
@@ -284,11 +300,23 @@ export function attachWebSocketServer(
         sendErrorAndClose(socket, 1011, 'STREAM_ERROR', 'Failed to synchronize match stream');
       } finally {
         reconciling = false;
+        if (phase === 'live') {
+          flushAuxEvents();
+        }
       }
     };
 
-    const onLiveEvent = (event: BallBroadcastEvent): void => {
+    const onStreamEvent = (event: MatchStreamEvent): void => {
       if (isClosed()) {
+        return;
+      }
+
+      if (event.type !== 'ball') {
+        if (phase === 'replaying' || reconciling) {
+          pendingAuxEvents.push(event);
+          return;
+        }
+        safeSendRaw(serializeStreamEvent(event));
         return;
       }
 
@@ -302,7 +330,7 @@ export function attachWebSocketServer(
       }
 
       if (event.seq === lastDeliveredSeq + 1) {
-        safeSendFrame(serializeBallEvent(event), event.seq);
+        safeSendFrame(serializeStreamEvent(event), event.seq);
         return;
       }
 
@@ -328,7 +356,7 @@ export function attachWebSocketServer(
     });
 
     // Subscribe to live match events BEFORE querying historical replay to prevent race gaps.
-    unsubscribe = eventBus.subscribeMatch(matchId, onLiveEvent);
+    unsubscribe = eventBus.subscribeMatchStream(matchId, onStreamEvent);
 
     void (async () => {
       try {
@@ -356,6 +384,7 @@ export function attachWebSocketServer(
         }
 
         phase = 'live';
+        flushAuxEvents();
         logger.debug('WebSocket client transitioned to live stream', {
           matchId,
           since,

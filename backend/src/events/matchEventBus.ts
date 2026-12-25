@@ -8,7 +8,39 @@ export interface BallBroadcastEvent {
   ball: SerializedBall;
 }
 
+export interface CommentaryBroadcastEvent {
+  type: 'commentary';
+  matchId: string;
+  ballId: string;
+  seq: number;
+  commentary: string;
+  source: 'ai' | 'fallback';
+}
+
+export interface SerializedChatMessage {
+  id: string;
+  matchId: string;
+  userId: string;
+  username: string;
+  displayName: string | null;
+  type: 'USER' | 'SYSTEM' | 'MODERATOR';
+  text: string;
+  createdAt: Date;
+}
+
+export interface ChatBroadcastEvent {
+  type: 'chat';
+  matchId: string;
+  message: SerializedChatMessage;
+}
+
+export type MatchStreamEvent =
+  | BallBroadcastEvent
+  | CommentaryBroadcastEvent
+  | ChatBroadcastEvent;
+
 export type BallEventListener = (event: BallBroadcastEvent) => void;
+export type MatchStreamListener = (event: MatchStreamEvent) => void;
 
 /**
  * Abstraction for match event distribution.
@@ -16,82 +48,118 @@ export type BallEventListener = (event: BallBroadcastEvent) => void;
  */
 export interface MatchEventBus {
   publishBall(event: BallBroadcastEvent): void;
+  publishCommentary(event: CommentaryBroadcastEvent): void;
+  publishChat(event: ChatBroadcastEvent): void;
   subscribeMatch(matchId: string, listener: BallEventListener): () => void;
+  subscribeMatchStream(matchId: string, listener: MatchStreamListener): () => void;
   subscriberCount(matchId?: string): number;
   clear(): void;
 }
 
 export class InMemoryMatchEventBus implements MatchEventBus {
-  private readonly subscribers = new Map<string, Set<BallEventListener>>();
+  private readonly ballSubscribers = new Map<string, Set<BallEventListener>>();
+  private readonly streamSubscribers = new Map<string, Set<MatchStreamListener>>();
 
-  /**
-   * Publish a committed ball event to all current subscribers of the target match.
-   */
   public publishBall(event: BallBroadcastEvent): void {
-    const listeners = this.subscribers.get(event.matchId);
+    const ballListeners = this.ballSubscribers.get(event.matchId);
+    if (ballListeners && ballListeners.size > 0) {
+      for (const listener of [...ballListeners]) {
+        try {
+          listener(event);
+        } catch (error) {
+          logger.error('Match ball subscriber threw an error', {
+            matchId: event.matchId,
+            seq: event.seq,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+
+    this.dispatchStreamEvent(event);
+  }
+
+  public publishCommentary(event: CommentaryBroadcastEvent): void {
+    this.dispatchStreamEvent(event);
+  }
+
+  public publishChat(event: ChatBroadcastEvent): void {
+    this.dispatchStreamEvent(event);
+  }
+
+  private dispatchStreamEvent(event: MatchStreamEvent): void {
+    const listeners = this.streamSubscribers.get(event.matchId);
     if (!listeners || listeners.size === 0) {
       return;
     }
 
-    // Snapshot listeners so unsubscribes during iteration cannot skip subscribers.
     for (const listener of [...listeners]) {
       try {
         listener(event);
       } catch (error) {
-        logger.error('Match event subscriber threw an error', {
+        logger.error('Match stream subscriber threw an error', {
           matchId: event.matchId,
-          seq: event.seq,
+          type: event.type,
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
   }
 
-  /**
-   * Subscribe a listener to committed ball events for a specific match.
-   * Returns an idempotent unsubscribe function.
-   */
   public subscribeMatch(matchId: string, listener: BallEventListener): () => void {
-    let listeners = this.subscribers.get(matchId);
+    return this.addListener(this.ballSubscribers, matchId, listener);
+  }
+
+  public subscribeMatchStream(matchId: string, listener: MatchStreamListener): () => void {
+    return this.addListener(this.streamSubscribers, matchId, listener);
+  }
+
+  private addListener<T>(
+    store: Map<string, Set<T>>,
+    matchId: string,
+    listener: T
+  ): () => void {
+    let listeners = store.get(matchId);
     if (!listeners) {
-      listeners = new Set<BallEventListener>();
-      this.subscribers.set(matchId, listeners);
+      listeners = new Set<T>();
+      store.set(matchId, listeners);
     }
 
     listeners.add(listener);
 
     return () => {
-      const current = this.subscribers.get(matchId);
+      const current = store.get(matchId);
       if (!current) {
         return;
       }
       current.delete(listener);
       if (current.size === 0) {
-        this.subscribers.delete(matchId);
+        store.delete(matchId);
       }
     };
   }
 
-  /**
-   * Return the number of active subscribers for one match or across all matches.
-   */
   public subscriberCount(matchId?: string): number {
     if (matchId !== undefined) {
-      return this.subscribers.get(matchId)?.size ?? 0;
+      return (
+        (this.ballSubscribers.get(matchId)?.size ?? 0) +
+        (this.streamSubscribers.get(matchId)?.size ?? 0)
+      );
     }
 
     let total = 0;
-    for (const listeners of this.subscribers.values()) {
+    for (const listeners of this.ballSubscribers.values()) {
+      total += listeners.size;
+    }
+    for (const listeners of this.streamSubscribers.values()) {
       total += listeners.size;
     }
     return total;
   }
 
-  /**
-   * Remove all active subscriptions.
-   */
   public clear(): void {
-    this.subscribers.clear();
+    this.ballSubscribers.clear();
+    this.streamSubscribers.clear();
   }
 }
 

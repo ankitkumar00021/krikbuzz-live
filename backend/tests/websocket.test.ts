@@ -9,11 +9,12 @@ import { createApp } from '../src/app';
 import { disconnectDatabase, prisma } from '../src/config/prisma';
 import { matchEventBus, type BallBroadcastEvent } from '../src/events/matchEventBus';
 import { DEMO_MATCH_ID, recordBallTransaction } from '../src/services/match.service';
+import { flushPendingCommentaryTasks } from '../src/services/ai/commentary.service';
 import { startDemoSimulator, stopDemoSimulator } from '../src/services/simulator.service';
 import { attachWebSocketServer, closeWebSocketServer } from '../src/ws';
 
 interface WsEventMessage {
-  type: 'ball' | 'error';
+  type: 'ball' | 'commentary' | 'chat' | 'error';
   matchId?: string;
   seq?: number;
   ball?: {
@@ -23,6 +24,7 @@ interface WsEventMessage {
     innings: number;
     overLabel: string;
   };
+  commentary?: string;
   code?: string;
   message?: string;
 }
@@ -30,12 +32,15 @@ interface WsEventMessage {
 function connectWs(url: string): Promise<{
   ws: WebSocket;
   messages: WsEventMessage[];
+  ballMessages: WsEventMessage[];
   waitForMessages: (count: number, timeoutMs?: number) => Promise<WsEventMessage[]>;
+  waitForBalls: (count: number, timeoutMs?: number) => Promise<WsEventMessage[]>;
   waitForClose: (timeoutMs?: number) => Promise<{ code: number; reason: string }>;
 }> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     const messages: WsEventMessage[] = [];
+    const ballMessages: WsEventMessage[] = [];
     const waiters: Array<() => void> = [];
     let closedInfo: { code: number; reason: string } | null = null;
     const closeWaiters: Array<(info: { code: number; reason: string }) => void> = [];
@@ -43,6 +48,9 @@ function connectWs(url: string): Promise<{
     ws.on('message', (data) => {
       const parsed = JSON.parse(data.toString()) as WsEventMessage;
       messages.push(parsed);
+      if (parsed.type === 'ball') {
+        ballMessages.push(parsed);
+      }
       for (const notify of [...waiters]) {
         notify();
       }
@@ -55,30 +63,39 @@ function connectWs(url: string): Promise<{
       }
     });
 
-    const waitForMessages = (count: number, timeoutMs = 5000): Promise<WsEventMessage[]> => {
-      if (messages.length >= count) {
-        return Promise.resolve(messages.slice(0, count));
+    const waitForBucket = (
+      bucket: WsEventMessage[],
+      count: number,
+      timeoutMs = 5000
+    ): Promise<WsEventMessage[]> => {
+      if (bucket.length >= count) {
+        return Promise.resolve(bucket.slice(0, count));
       }
       return new Promise((res, rej) => {
         const timer = setTimeout(() => {
           rej(
             new Error(
-              `Timed out waiting for ${count} WS messages (received ${messages.length})`
+              `Timed out waiting for ${count} WS messages (received ${bucket.length})`
             )
           );
         }, timeoutMs);
 
         const check = () => {
-          if (messages.length >= count) {
+          if (bucket.length >= count) {
             clearTimeout(timer);
             const idx = waiters.indexOf(check);
             if (idx !== -1) waiters.splice(idx, 1);
-            res(messages.slice(0, count));
+            res(bucket.slice(0, count));
           }
         };
         waiters.push(check);
       });
     };
+
+    const waitForMessages = (count: number, timeoutMs = 5000) =>
+      waitForBucket(messages, count, timeoutMs);
+    const waitForBalls = (count: number, timeoutMs = 5000) =>
+      waitForBucket(ballMessages, count, timeoutMs);
 
     const waitForClose = (timeoutMs = 5000): Promise<{ code: number; reason: string }> => {
       if (closedInfo) {
@@ -95,7 +112,9 @@ function connectWs(url: string): Promise<{
       });
     };
 
-    ws.once('open', () => resolve({ ws, messages, waitForMessages, waitForClose }));
+    ws.once('open', () =>
+      resolve({ ws, messages, ballMessages, waitForMessages, waitForBalls, waitForClose })
+    );
     ws.once('error', (err) => reject(err));
   });
 }
@@ -182,6 +201,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
 
   after(async () => {
     stopDemoSimulator();
+    await flushPendingCommentaryTasks();
     await closeWebSocketServer(wss);
 
     if (createdMatchIds.length > 0) {
@@ -240,7 +260,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
     }
 
     const client = await connectWs(`${wsBaseUrl}?matchId=${matchId}&since=2`);
-    const replayed = await client.waitForMessages(2);
+    const replayed = await client.waitForBalls(2);
     assert.deepEqual(
       replayed.map((m) => m.seq),
       [3, 4]
@@ -256,7 +276,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
       runsScored: 6,
     });
 
-    const allThree = await client.waitForMessages(3);
+    const allThree = await client.waitForBalls(3);
     assert.equal(allThree[2]?.seq, 5);
     assert.equal(allThree[2]?.ball?.seq, 5);
 
@@ -322,10 +342,10 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
     for (let i = 0; i < clients.length; i++) {
       const client = clients[i]!;
       const expected = expectedRanges[i]!;
-      const msgs = await client.waitForMessages(expected.length, 8000);
+      const msgs = await client.waitForBalls(expected.length, 8000);
       // Small grace wait to ensure no duplicate trailing events arrive
       await new Promise((r) => setTimeout(r, 80));
-      assert.equal(client.messages.length, expected.length, `Client ${i} count mismatch`);
+      assert.equal(client.ballMessages.length, expected.length, `Client ${i} count mismatch`);
       assert.deepEqual(
         msgs.map((m) => m.seq),
         expected,
@@ -348,16 +368,16 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
     await recordBallTransaction(matchA, makeDotBall());
     await recordBallTransaction(matchB, makeDotBall());
 
-    await clientA1.waitForMessages(2);
-    await clientA2.waitForMessages(2);
-    await clientB1.waitForMessages(1);
+    await clientA1.waitForBalls(2);
+    await clientA2.waitForBalls(2);
+    await clientB1.waitForBalls(1);
 
     assert.deepEqual(
-      clientA1.messages.map((m) => m.seq),
+      clientA1.ballMessages.map((m) => m.seq),
       [1, 2]
     );
     assert.deepEqual(
-      clientB1.messages.map((m) => m.seq),
+      clientB1.ballMessages.map((m) => m.seq),
       [1]
     );
 
@@ -366,16 +386,16 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
     await clientA2.waitForClose();
 
     await recordBallTransaction(matchA, makeDotBall());
-    await clientA1.waitForMessages(3);
+    await clientA1.waitForBalls(3);
     assert.deepEqual(
-      clientA1.messages.map((m) => m.seq),
+      clientA1.ballMessages.map((m) => m.seq),
       [1, 2, 3]
     );
 
     // Ball 4 persists while clientA2 is offline, then clientA2 reconnects with since=2
     await recordBallTransaction(matchA, makeDotBall());
     const reconnectedA2 = await connectWs(`${wsBaseUrl}?matchId=${matchA}&since=2`);
-    const missedMsgs = await reconnectedA2.waitForMessages(2);
+    const missedMsgs = await reconnectedA2.waitForBalls(2);
     assert.deepEqual(
       missedMsgs.map((m) => m.seq),
       [3, 4]
@@ -383,7 +403,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
 
     // Live ball 5 arrives after reconnect
     await recordBallTransaction(matchA, makeDotBall());
-    const afterLive = await reconnectedA2.waitForMessages(3);
+    const afterLive = await reconnectedA2.waitForBalls(3);
     assert.deepEqual(
       afterLive.map((m) => m.seq),
       [3, 4, 5]
@@ -398,7 +418,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
     };
     matchEventBus.publishBall(dupEvent);
     await new Promise((r) => setTimeout(r, 50));
-    assert.equal(reconnectedA2.messages.length, 3);
+    assert.equal(reconnectedA2.ballMessages.length, 3);
 
     clientA1.ws.close();
     reconnectedA2.ws.close();
@@ -447,7 +467,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
     });
     assert.equal(simRes3.status, 201);
 
-    const liveMsgs = await client.waitForMessages(10);
+    const liveMsgs = await client.waitForBalls(10);
     assert.deepEqual(
       liveMsgs.map((m) => m.seq),
       [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
@@ -457,7 +477,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
 
     // Reconnecting after rollover with since=0 replays all historical balls monotonically
     const replayClient = await connectWs(`${wsBaseUrl}?matchId=${matchId}&since=0`);
-    const replayedAfterRollover = await replayClient.waitForMessages(10);
+    const replayedAfterRollover = await replayClient.waitForBalls(10);
     assert.deepEqual(
       replayedAfterRollover.map((m) => m.seq),
       [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
@@ -474,7 +494,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
       `${wsBaseUrl}?matchId=${DEMO_MATCH_ID}&since=${lastDemoSeq}`
     );
     await startDemoSimulator(350);
-    const demoMsgs = await demoClient.waitForMessages(2, 4000);
+    const demoMsgs = await demoClient.waitForBalls(2, 4000);
     stopDemoSimulator();
 
     assert.ok(demoMsgs.length >= 2);
@@ -535,7 +555,7 @@ describe('Phase 3 WebSocket Infrastructure Tests', () => {
       await recordBallTransaction(matchId, makeDotBall());
       await recordBallTransaction(matchId, makeDotBall());
 
-      const healthyMsgs = await healthyClient.waitForMessages(2);
+      const healthyMsgs = await healthyClient.waitForBalls(2);
       assert.deepEqual(
         healthyMsgs.map((m) => m.seq),
         [1, 2]

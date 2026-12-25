@@ -7,16 +7,23 @@ import {
   handleSimulateMatch,
 } from '../controllers/match.controller';
 import {
+  handleAskMatch,
+  handleGetMatchChat,
+  handlePostMatchChat,
+} from '../controllers/phase5.controller';
+import {
   handleGetLeaderboard,
   handleSubmitPrediction,
 } from '../controllers/prediction.controller';
 import { authenticate, requireRole } from '../middleware/auth';
+import { chatRateLimiter } from '../middleware/rateLimit';
 import { validateRequest } from '../middleware/validate';
 import {
   ballsQuerySchema,
   matchParamsSchema,
   simulateMatchSchema,
 } from '../validators/match.validator';
+import { askMatchSchema, createChatMessageSchema } from '../validators/phase5.validator';
 import { createPredictionSchema } from '../validators/prediction.validator';
 
 export const matchRouter = Router();
@@ -46,4 +53,21 @@ matchRouter.get(
   '/:id/leaderboard',
   validateRequest({ params: matchParamsSchema }),
   handleGetLeaderboard
+);
+matchRouter.post(
+  '/:id/ask',
+  validateRequest({ params: matchParamsSchema, body: askMatchSchema }),
+  handleAskMatch
+);
+matchRouter.get(
+  '/:id/chat',
+  validateRequest({ params: matchParamsSchema }),
+  handleGetMatchChat
+);
+matchRouter.post(
+  '/:id/chat',
+  authenticate,
+  validateRequest({ params: matchParamsSchema, body: createChatMessageSchema }),
+  chatRateLimiter,
+  handlePostMatchChat
 );

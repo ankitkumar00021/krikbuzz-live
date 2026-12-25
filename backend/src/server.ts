@@ -2,6 +2,7 @@ import http from 'node:http';
 import { createApp } from './app';
 import { env } from './config/env';
 import { checkDatabaseConnection, disconnectDatabase } from './config/prisma';
+import { flushPendingCommentaryTasks } from './services/ai/commentary.service';
 import { startDemoSimulator, stopDemoSimulator } from './services/simulator.service';
 import { logger } from './utils/logger';
 import { attachWebSocketServer, closeWebSocketServer } from './ws';
@@ -36,18 +37,20 @@ async function bootstrap(): Promise<void> {
 
     stopDemoSimulator();
 
-    void closeWebSocketServer(wss).then(() => {
-      server.close(async (err) => {
-        if (err) {
-          logger.error('Error closing HTTP server', { error: err.message });
-          process.exit(1);
-        }
+    void closeWebSocketServer(wss)
+      .then(() => flushPendingCommentaryTasks())
+      .then(() => {
+        server.close(async (err) => {
+          if (err) {
+            logger.error('Error closing HTTP server', { error: err.message });
+            process.exit(1);
+          }
 
-        await disconnectDatabase();
-        logger.info('Graceful shutdown completed');
-        process.exit(0);
+          await disconnectDatabase();
+          logger.info('Graceful shutdown completed');
+          process.exit(0);
+        });
       });
-    });
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));

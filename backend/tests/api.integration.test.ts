@@ -7,6 +7,7 @@ import bcrypt from 'bcrypt';
 import { createApp } from '../src/app';
 import { disconnectDatabase, prisma } from '../src/config/prisma';
 import { DEMO_MATCH_ID, recordBallTransaction } from '../src/services/match.service';
+import { flushPendingCommentaryTasks } from '../src/services/ai/commentary.service';
 import {
   isDemoSimulatorRunning,
   startDemoSimulator,
@@ -99,6 +100,7 @@ describe('Phase 2 Core Backend Integration Tests', () => {
 
   after(async () => {
     stopDemoSimulator();
+    await flushPendingCommentaryTasks();
 
     if (createdMatchIds.length > 0) {
       await prisma.match.deleteMany({ where: { id: { in: createdMatchIds } } });

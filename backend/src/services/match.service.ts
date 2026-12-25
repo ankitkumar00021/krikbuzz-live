@@ -2,6 +2,7 @@ import { MatchFormat, MatchStatus, Prisma, type Ball, type Match } from '@prisma
 import { prisma } from '../config/prisma';
 import { matchEventBus } from '../events/matchEventBus';
 import { AppError } from '../utils/AppError';
+import { enqueueBallCommentary } from './ai/commentary.service';
 import {
   resolvePredictionsInTransaction,
   voidCyclePredictionsInTransaction,
@@ -448,6 +449,9 @@ export async function recordBallTransaction(
     seq: result.ball.seq,
     ball: result.ball,
   });
+
+  // Trigger non-blocking asynchronous commentary generation & broadcast.
+  enqueueBallCommentary(result.ball);
 
   return result;
 }

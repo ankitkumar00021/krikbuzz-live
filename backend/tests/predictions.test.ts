@@ -8,6 +8,7 @@ import { createApp } from '../src/app';
 import { disconnectDatabase, prisma } from '../src/config/prisma';
 import { matchEventBus } from '../src/events/matchEventBus';
 import { DEMO_MATCH_ID, recordBallTransaction } from '../src/services/match.service';
+import { flushPendingCommentaryTasks } from '../src/services/ai/commentary.service';
 import { deriveMatchStats } from '../src/services/scoring.service';
 import {
   evaluateOverResolution,
@@ -168,6 +169,7 @@ describe('Phase 4 Prediction Engine & Leaderboard', () => {
   });
 
   after(async () => {
+    await flushPendingCommentaryTasks();
     if (createdPredictionIds.length > 0) {
       await prisma.prediction.deleteMany({ where: { id: { in: createdPredictionIds } } });
     }
