@@ -1,30 +1,414 @@
 import type { Server as HttpServer } from 'node:http';
-import { WebSocketServer } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  matchEventBus,
+  type BallBroadcastEvent,
+  type MatchEventBus,
+} from '../events/matchEventBus';
+import {
+  ensureMatchExists,
+  getMatchBallsSince,
+  type SerializedBall,
+} from '../services/match.service';
+import { AppError } from '../utils/AppError';
 import { logger } from '../utils/logger';
+import { parseWsSubscriptionUrl } from './subscription';
 
-export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const DEFAULT_MAX_CONNECTIONS = 1000;
+const DEFAULT_MAX_PAYLOAD_BYTES = 16 * 1024;
+const DEFAULT_MAX_BUFFERED_BYTES = 1024 * 1024;
+
+export interface WebSocketServerOptions {
+  heartbeatIntervalMs?: number;
+  maxConnections?: number;
+  maxPayloadBytes?: number;
+  maxBufferedBytes?: number;
+  eventBus?: MatchEventBus;
+}
+
+interface ClientSession {
+  socket: WebSocket;
+  isAlive: boolean;
+  cleanup: () => void;
+}
+
+const serializedEventCache = new WeakMap<BallBroadcastEvent, string>();
+
+function serializeBallEvent(event: BallBroadcastEvent): string {
+  let payload = serializedEventCache.get(event);
+  if (!payload) {
+    payload = JSON.stringify(event);
+    serializedEventCache.set(event, payload);
+  }
+  return payload;
+}
+
+function toBallEventPayload(ball: SerializedBall): string {
+  const event: BallBroadcastEvent = {
+    type: 'ball',
+    matchId: ball.matchId,
+    seq: ball.seq,
+    ball,
+  };
+  return JSON.stringify(event);
+}
+
+function sendErrorAndClose(
+  socket: WebSocket,
+  closeCode: number,
+  errorCode: string,
+  message: string
+): void {
+  if (socket.readyState === WebSocket.OPEN) {
+    try {
+      socket.send(
+        JSON.stringify({
+          type: 'error',
+          code: errorCode,
+          message,
+        })
+      );
+    } catch {
+      // Ignore send failure during error close
+    }
+  }
+
+  if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+    socket.close(closeCode, message.slice(0, 120));
+  }
+}
+
+/**
+ * Attach the gapless replay-to-live WebSocket server on `/ws`.
+ */
+export function attachWebSocketServer(
+  httpServer: HttpServer,
+  options: WebSocketServerOptions = {}
+): WebSocketServer {
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
+  const maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
+  const maxBufferedBytes = options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES;
+  const eventBus = options.eventBus ?? matchEventBus;
+
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws',
+    maxPayload: maxPayloadBytes,
   });
 
+  const sessions = new Set<ClientSession>();
+
+  const heartbeatTimer = setInterval(() => {
+    for (const session of [...sessions]) {
+      if (!session.isAlive) {
+        logger.warn('Terminating stale WebSocket connection (missed pong)');
+        session.cleanup();
+        session.socket.terminate();
+        continue;
+      }
+
+      session.isAlive = false;
+      if (session.socket.readyState === WebSocket.OPEN) {
+        try {
+          session.socket.ping();
+        } catch {
+          session.cleanup();
+          session.socket.terminate();
+        }
+      }
+    }
+  }, heartbeatIntervalMs);
+
+  heartbeatTimer.unref?.();
+
   wss.on('connection', (socket, request) => {
-    logger.debug('WebSocket client connected', {
-      remoteAddress: request.socket.remoteAddress,
+    if (sessions.size >= maxConnections) {
+      logger.warn('WebSocket connection limit reached', { maxConnections });
+      sendErrorAndClose(socket, 4008, 'CONNECTION_LIMIT_REACHED', 'Server connection limit reached');
+      return;
+    }
+
+    const parsed = parseWsSubscriptionUrl(request.url);
+    if (!parsed.ok) {
+      sendErrorAndClose(socket, 4000, parsed.code, parsed.message);
+      return;
+    }
+
+    const { matchId, since } = parsed.value;
+
+    let phase: 'replaying' | 'live' | 'closed' = 'replaying';
+    const isClosed = (): boolean => phase === 'closed';
+    let lastDeliveredSeq = since;
+    let bufferedEvents: BallBroadcastEvent[] = [];
+    let reconciling = false;
+    let unsubscribe: (() => void) | null = null;
+
+    const session: ClientSession = {
+      socket,
+      isAlive: true,
+      cleanup: () => {
+        if (phase === 'closed') {
+          return;
+        }
+        phase = 'closed';
+        bufferedEvents = [];
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
+        sessions.delete(session);
+      },
+    };
+
+    sessions.add(session);
+
+    const safeSendFrame = (payload: string, seq: number): boolean => {
+      if (isClosed() || socket.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+
+      if (socket.bufferedAmount > maxBufferedBytes) {
+        logger.warn('Terminating slow WebSocket client due to backpressure', {
+          matchId,
+          bufferedAmount: socket.bufferedAmount,
+          maxBufferedBytes,
+        });
+        session.cleanup();
+        socket.terminate();
+        return false;
+      }
+
+      try {
+        socket.send(payload, (err) => {
+          if (err && !isClosed()) {
+            logger.warn('WebSocket send failed; cleaning up client', {
+              matchId,
+              seq,
+              error: err.message,
+            });
+            session.cleanup();
+          }
+        });
+        lastDeliveredSeq = seq;
+        return true;
+      } catch (error) {
+        logger.warn('WebSocket send threw synchronously; cleaning up client', {
+          matchId,
+          seq,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        session.cleanup();
+        return false;
+      }
+    };
+
+    const deliverBallRecord = (ball: SerializedBall): boolean => {
+      if (ball.seq <= lastDeliveredSeq) {
+        return true;
+      }
+      return safeSendFrame(toBallEventPayload(ball), ball.seq);
+    };
+
+    const deliverBufferedEvent = (event: BallBroadcastEvent): boolean => {
+      if (event.seq <= lastDeliveredSeq) {
+        return true;
+      }
+      return safeSendFrame(serializeBallEvent(event), event.seq);
+    };
+
+    const drainContiguousBuffer = (): boolean => {
+      if (bufferedEvents.length === 0) {
+        return true;
+      }
+
+      bufferedEvents.sort((a, b) => a.seq - b.seq);
+
+      while (bufferedEvents.length > 0 && !isClosed()) {
+        const next = bufferedEvents[0]!;
+        if (next.seq <= lastDeliveredSeq) {
+          bufferedEvents.shift();
+          continue;
+        }
+        if (next.seq > lastDeliveredSeq + 1) {
+          // Gap detected: reconcile from authoritative PostgreSQL history.
+          return false;
+        }
+        bufferedEvents.shift();
+        if (!deliverBufferedEvent(next)) {
+          return true;
+        }
+      }
+
+      return true;
+    };
+
+    const reconcileGap = async (): Promise<void> => {
+      if (reconciling || isClosed()) {
+        return;
+      }
+      reconciling = true;
+      try {
+        while (!isClosed()) {
+          const catchUpBalls = await getMatchBallsSince(matchId, lastDeliveredSeq);
+          if (isClosed()) {
+            return;
+          }
+          for (const ball of catchUpBalls) {
+            if (!deliverBallRecord(ball)) {
+              return;
+            }
+          }
+          if (drainContiguousBuffer()) {
+            break;
+          }
+          if (catchUpBalls.length === 0 && bufferedEvents.length > 0) {
+            bufferedEvents.sort((a, b) => a.seq - b.seq);
+            for (const pending of bufferedEvents) {
+              if (!deliverBufferedEvent(pending)) {
+                return;
+              }
+            }
+            bufferedEvents = [];
+            break;
+          }
+        }
+      } catch (error) {
+        logger.error('WebSocket gap reconciliation failed', {
+          matchId,
+          lastDeliveredSeq,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        session.cleanup();
+        sendErrorAndClose(socket, 1011, 'STREAM_ERROR', 'Failed to synchronize match stream');
+      } finally {
+        reconciling = false;
+      }
+    };
+
+    const onLiveEvent = (event: BallBroadcastEvent): void => {
+      if (isClosed()) {
+        return;
+      }
+
+      if (phase === 'replaying' || reconciling) {
+        bufferedEvents.push(event);
+        return;
+      }
+
+      if (event.seq <= lastDeliveredSeq) {
+        return;
+      }
+
+      if (event.seq === lastDeliveredSeq + 1) {
+        safeSendFrame(serializeBallEvent(event), event.seq);
+        return;
+      }
+
+      // Rare concurrent out-of-order live event: buffer and reconcile from PostgreSQL.
+      bufferedEvents.push(event);
+      void reconcileGap();
+    };
+
+    socket.on('pong', () => {
+      session.isAlive = true;
     });
 
     socket.on('error', (error) => {
-      logger.warn('WebSocket client error', { error: error.message });
+      logger.warn('WebSocket client error', {
+        matchId,
+        error: error.message,
+      });
+      session.cleanup();
     });
 
     socket.on('close', () => {
-      logger.debug('WebSocket client disconnected');
+      session.cleanup();
     });
+
+    // Subscribe to live match events BEFORE querying historical replay to prevent race gaps.
+    unsubscribe = eventBus.subscribeMatch(matchId, onLiveEvent);
+
+    void (async () => {
+      try {
+        await ensureMatchExists(matchId);
+        if (isClosed()) {
+          return;
+        }
+
+        const history = await getMatchBallsSince(matchId, since);
+        if (isClosed()) {
+          return;
+        }
+
+        for (const ball of history) {
+          if (!deliverBallRecord(ball)) {
+            return;
+          }
+        }
+
+        if (!drainContiguousBuffer()) {
+          await reconcileGap();
+          if (isClosed()) {
+            return;
+          }
+        }
+
+        phase = 'live';
+        logger.debug('WebSocket client transitioned to live stream', {
+          matchId,
+          since,
+          lastDeliveredSeq,
+          remoteAddress: request.socket.remoteAddress,
+        });
+      } catch (error) {
+        if (isClosed()) {
+          return;
+        }
+        session.cleanup();
+        if (error instanceof AppError && error.statusCode === 404) {
+          sendErrorAndClose(socket, 4004, error.code, error.message);
+        } else {
+          logger.error('WebSocket replay initialization failed', {
+            matchId,
+            since,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          sendErrorAndClose(socket, 1011, 'STREAM_ERROR', 'Failed to initialize match stream');
+        }
+      }
+    })();
   });
 
   wss.on('error', (error) => {
     logger.error('WebSocket server error', { error: error.message });
   });
 
+  wss.on('close', () => {
+    clearInterval(heartbeatTimer);
+    for (const session of [...sessions]) {
+      session.cleanup();
+    }
+  });
+
   return wss;
+}
+
+/**
+ * Gracefully close all active WebSocket clients and shut down the WebSocketServer.
+ */
+export function closeWebSocketServer(wss: WebSocketServer): Promise<void> {
+  return new Promise((resolve) => {
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+        client.close(1001, 'Server shutting down');
+      }
+    }
+
+    wss.close(() => {
+      logger.info('WebSocket server closed');
+      resolve();
+    });
+  });
 }

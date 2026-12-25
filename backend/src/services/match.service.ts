@@ -1,5 +1,6 @@
 import { MatchFormat, MatchStatus, Prisma, type Ball, type Match } from '@prisma/client';
 import { prisma } from '../config/prisma';
+import { matchEventBus } from '../events/matchEventBus';
 import { AppError } from '../utils/AppError';
 import {
   computeNextDeliveryState,
@@ -266,14 +267,12 @@ export async function getMatchById(matchId: string): Promise<SerializedMatch> {
 }
 
 /**
- * Return all balls for a match with sequence strictly greater than `sinceSeq`, ordered ascending.
+ * Verify a match exists (creating the mandatory demo match if requested) or throw 404.
  */
-export async function getMatchBallsSince(
-  matchId: string,
-  sinceSeq: number
-): Promise<SerializedBall[]> {
+export async function ensureMatchExists(matchId: string): Promise<void> {
   if (matchId === DEMO_MATCH_ID) {
     await ensureDemoMatch();
+    return;
   }
 
   const match = await prisma.match.findUnique({
@@ -283,6 +282,16 @@ export async function getMatchBallsSince(
   if (!match) {
     throw new AppError(`Match "${matchId}" not found`, 404, 'MATCH_NOT_FOUND');
   }
+}
+
+/**
+ * Return all balls for a match with sequence strictly greater than `sinceSeq`, ordered ascending.
+ */
+export async function getMatchBallsSince(
+  matchId: string,
+  sinceSeq: number
+): Promise<SerializedBall[]> {
+  await ensureMatchExists(matchId);
 
   const balls = await prisma.ball.findMany({
     where: {
@@ -307,7 +316,7 @@ export async function recordBallTransaction(
   inputOrFactory: DeliveryInputFactory,
   options: RecordBallOptions = {}
 ): Promise<{ ball: SerializedBall; match: SerializedMatch }> {
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT id FROM "Match" WHERE id = ${matchId} FOR UPDATE
     `;
@@ -423,4 +432,14 @@ export async function recordBallTransaction(
       match: serializeMatch(updatedMatch, derivedAfter),
     };
   });
+
+  // Broadcast strictly AFTER PostgreSQL transaction commit.
+  matchEventBus.publishBall({
+    type: 'ball',
+    matchId: result.ball.matchId,
+    seq: result.ball.seq,
+    ball: result.ball,
+  });
+
+  return result;
 }

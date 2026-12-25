@@ -4,7 +4,7 @@ import { env } from './config/env';
 import { checkDatabaseConnection, disconnectDatabase } from './config/prisma';
 import { startDemoSimulator, stopDemoSimulator } from './services/simulator.service';
 import { logger } from './utils/logger';
-import { attachWebSocketServer } from './ws';
+import { attachWebSocketServer, closeWebSocketServer } from './ws';
 
 async function bootstrap(): Promise<void> {
   if (!env.hasExplicitJwtSecret && env.isDevelopment) {
@@ -36,19 +36,17 @@ async function bootstrap(): Promise<void> {
 
     stopDemoSimulator();
 
-    wss.close(() => {
-      logger.info('WebSocket server closed');
-    });
+    void closeWebSocketServer(wss).then(() => {
+      server.close(async (err) => {
+        if (err) {
+          logger.error('Error closing HTTP server', { error: err.message });
+          process.exit(1);
+        }
 
-    server.close(async (err) => {
-      if (err) {
-        logger.error('Error closing HTTP server', { error: err.message });
-        process.exit(1);
-      }
-
-      await disconnectDatabase();
-      logger.info('Graceful shutdown completed');
-      process.exit(0);
+        await disconnectDatabase();
+        logger.info('Graceful shutdown completed');
+        process.exit(0);
+      });
     });
   };
 

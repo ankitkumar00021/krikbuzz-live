@@ -354,6 +354,15 @@ describe('Phase 2 Core Backend Integration Tests', () => {
       [6, 7, 8]
     );
 
+    // Invalid since query params (including empty ?since=) must return 400
+    for (const badSince of ['', 'abc', '-1', '1.5']) {
+      const badSinceRes = await requestJson(
+        baseUrl,
+        `/api/matches/${matchId}/balls?since=${encodeURIComponent(badSince)}`
+      );
+      assert.equal(badSinceRes.status, 400, `Expected 400 for since=${JSON.stringify(badSince)}`);
+    }
+
     // Simulate innings 2 chase completion (4 consecutive sixes -> 24 >= 21)
     await requestJson(baseUrl, `/api/matches/${matchId}/simulate`, {
       method: 'POST',

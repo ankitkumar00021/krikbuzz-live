@@ -21,12 +21,18 @@ export const matchParamsSchema = z.object({
   id: z.string().trim().min(1, 'Match id is required'),
 });
 
+export const sinceQueryValueSchema = z
+  .string()
+  .trim()
+  .regex(/^\d+$/, 'since must be a non-negative integer')
+  .transform((value) => Number(value))
+  .refine(
+    (num) => Number.isSafeInteger(num) && num >= 0,
+    'since must be a non-negative integer'
+  );
+
 export const ballsQuerySchema = z.object({
-  since: z.coerce
-    .number({ invalid_type_error: 'since must be a non-negative integer' })
-    .int('since must be an integer')
-    .min(0, 'since must be greater than or equal to 0')
-    .default(0),
+  since: z.union([z.undefined(), sinceQueryValueSchema]).transform((value) => value ?? 0),
 });
 
 export const simulateMatchSchema = z
