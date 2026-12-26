@@ -202,6 +202,18 @@ describe('Phase 2 Core Backend Integration Tests', () => {
     assert.equal(loginRes.body.user.id, signupRes.body.user.id);
     assert.equal(loginRes.body.user.role, 'FAN');
     fanToken = loginRes.body.token;
+
+    // GET /api/auth/me verifies JWT against PostgreSQL and returns public profile
+    const meRes = await requestJson<{ user: { id: string; email: string; role: string; passwordHash?: string } }>(
+      baseUrl,
+      '/api/auth/me',
+      { token: fanToken }
+    );
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.body.user.id, signupRes.body.user.id);
+    assert.equal(meRes.body.user.email, fanEmail);
+    assert.equal(meRes.body.user.role, 'FAN');
+    assert.equal(meRes.body.user.passwordHash, undefined);
   });
 
   it('enforces JWT auth and ADMIN role authorization on POST /api/matches/:id/simulate', async () => {

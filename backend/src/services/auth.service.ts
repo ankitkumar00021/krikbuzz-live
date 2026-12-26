@@ -196,3 +196,26 @@ export async function loginUser(input: LoginInput): Promise<AuthResponse> {
   const token = signAuthToken(user);
   return { token, user: toPublicUser(user) };
 }
+
+/**
+ * Retrieve the public profile for an authenticated user.
+ */
+export async function getUserProfile(userId: string): Promise<PublicUser> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      email: true,
+      username: true,
+      displayName: true,
+      role: true,
+      createdAt: true,
+    },
+  });
+
+  if (!user) {
+    throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+  }
+
+  return toPublicUser(user);
+}

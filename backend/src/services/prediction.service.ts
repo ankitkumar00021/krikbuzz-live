@@ -291,3 +291,38 @@ export async function getMatchLeaderboard(matchId: string): Promise<MatchLeaderb
     leaderboard,
   };
 }
+
+/**
+ * List the authenticated user's persisted predictions for the current match cycle.
+ */
+export async function getUserMatchPredictions(
+  matchId: string,
+  userId: string
+): Promise<{ matchId: string; cycle: number; predictions: SerializedPrediction[] }> {
+  await ensureMatchExists(matchId);
+
+  const match = await prisma.match.findUnique({
+    where: { id: matchId },
+    select: { id: true, currentCycle: true },
+  });
+
+  if (!match) {
+    throw new AppError(`Match "${matchId}" not found`, 404, 'MATCH_NOT_FOUND');
+  }
+
+  const rows = await prisma.prediction.findMany({
+    where: {
+      matchId,
+      cycle: match.currentCycle,
+      userId,
+      type: PredictionType.NEXT_OVER_RUNS,
+    },
+    orderBy: [{ innings: 'asc' }, { targetOver: 'asc' }, { createdAt: 'asc' }],
+  });
+
+  return {
+    matchId,
+    cycle: match.currentCycle,
+    predictions: rows.map(serializePrediction),
+  };
+}

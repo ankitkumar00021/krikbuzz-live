@@ -319,6 +319,18 @@ describe('Phase 4 Prediction Engine & Leaderboard', () => {
       body: { innings: 2, over: 0, bucket: '0-5' },
     });
     assert.equal(inn2.status, 201);
+
+    // GET /api/matches/:id/predictions returns the authenticated fan's persisted predictions
+    const listPreds = await requestJson<{
+      matchId: string;
+      cycle: number;
+      predictions: Array<{ innings: number; over: number; bucket: string }>;
+    }>(baseUrl, `/api/matches/${matchId}/predictions`, {
+      token: fanAToken,
+    });
+    assert.equal(listPreds.status, 200);
+    assert.equal(listPreds.body.matchId, matchId);
+    assert.equal(listPreds.body.predictions.length, 2);
   });
 
   it('locks overs once the first delivery is recorded and handles concurrent submissions safely', async () => {

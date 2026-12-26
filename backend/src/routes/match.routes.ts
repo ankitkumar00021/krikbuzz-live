@@ -13,6 +13,7 @@ import {
 } from '../controllers/phase5.controller';
 import {
   handleGetLeaderboard,
+  handleListUserPredictions,
   handleSubmitPrediction,
 } from '../controllers/prediction.controller';
 import { authenticate, requireRole } from '../middleware/auth';
@@ -41,6 +42,12 @@ matchRouter.post(
   requireRole(UserRole.ADMIN),
   validateRequest({ params: matchParamsSchema, body: simulateMatchSchema }),
   handleSimulateMatch
+);
+matchRouter.get(
+  '/:id/predictions',
+  authenticate,
+  validateRequest({ params: matchParamsSchema }),
+  handleListUserPredictions
 );
 matchRouter.post(
   '/:id/predictions',
