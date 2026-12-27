@@ -35,8 +35,9 @@ async function bootstrap(): Promise<void> {
 
   const dbConnected = await waitForDatabaseConnection();
 
-  server.listen(env.port, () => {
+  server.listen(env.port, '0.0.0.0', () => {
     logger.info('Krikbuzz Live backend server started', {
+      host: '0.0.0.0',
       port: env.port,
       nodeEnv: env.nodeEnv,
       corsOrigins: env.corsOrigins,

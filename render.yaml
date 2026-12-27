@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: krikbuzz-live-backend
+    runtime: node
+    plan: free
+    # Select the same Render region as your existing Render PostgreSQL database for Internal Database URL access
+    autoDeploy: true
+    buildCommand: npm ci --include=dev && npm run prisma:generate --workspace=backend && npm run build --workspace=backend
+    startCommand: npm run prisma:migrate:deploy --workspace=backend && npm run start --workspace=backend
+    healthCheckPath: /api/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: TRUST_PROXY
+        value: "1"
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 7d
+      - key: BCRYPT_SALT_ROUNDS
+        value: "12"
+      - key: CORS_ORIGIN
+        sync: false
+      - key: AI_PROVIDER
+        value: groq
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        value: llama-3.1-8b-instant
+      - key: AI_TIMEOUT_MS
+        value: "5000"
+      - key: AI_MAX_RETRIES
+        value: "1"
+      - key: AUTH_RATE_LIMIT_MAX
+        value: "60"
+      - key: ASK_RATE_LIMIT_MAX
+        value: "40"
+      - key: WS_MAX_CONNECTIONS
+        value: "1000"
+      - key: WS_MAX_CONNECTIONS_PER_IP
+        value: "200"
+      - key: DB_RETRY_ATTEMPTS
+        value: "5"
+      - key: DB_RETRY_DELAY_MS
+        value: "2000"

@@ -7,15 +7,32 @@ export type WsConnectionStatus =
   | 'reconnecting'
   | 'disconnected';
 
-const DEFAULT_WS_BASE_URL = (() => {
-  const envUrl = import.meta.env.VITE_WS_URL;
-  if (envUrl) return envUrl;
+function resolveWsBaseUrl(): string {
+  const explicitWs = (import.meta.env.VITE_WS_URL ?? '').trim();
+  if (explicitWs) {
+    const trimmed = explicitWs.replace(/\/+$/, '');
+    return trimmed.endsWith('/ws') ? trimmed : `${trimmed}/ws`;
+  }
+
+  const configuredApi = (
+    import.meta.env.VITE_API_URL ||
+    import.meta.env.VITE_API_BASE_URL ||
+    ''
+  ).trim();
+  if (/^https?:\/\//i.test(configuredApi)) {
+    const parsedApi = new URL(configuredApi);
+    const wsProto = parsedApi.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${wsProto}//${parsedApi.host}/ws`;
+  }
+
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   if (import.meta.env.PROD) {
     return `${protocol}//${window.location.host}/ws`;
   }
   return `${protocol}//localhost:4000/ws`;
-})();
+}
+
+const DEFAULT_WS_BASE_URL = resolveWsBaseUrl();
 
 export interface UseMatchStreamOptions {
   matchId: string;

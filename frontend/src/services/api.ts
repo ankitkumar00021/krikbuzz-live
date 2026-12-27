@@ -10,9 +10,22 @@ import type {
   SerializedBall,
 } from '../types/api';
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ||
-  (import.meta.env.PROD ? '/api' : 'http://localhost:4000/api');
+export function resolveApiBaseUrl(): string {
+  const configured = (
+    import.meta.env.VITE_API_URL ||
+    import.meta.env.VITE_API_BASE_URL ||
+    ''
+  ).trim();
+
+  if (configured) {
+    const trimmed = configured.replace(/\/+$/, '');
+    return trimmed.endsWith('/api') ? trimmed : `${trimmed}/api`;
+  }
+
+  return import.meta.env.PROD ? '/api' : 'http://localhost:4000/api';
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 export const AUTH_TOKEN_STORAGE_KEY = 'krikbuzz_auth_token';
 
 export const apiClient = axios.create({
