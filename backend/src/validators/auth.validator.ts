@@ -2,13 +2,18 @@ import { z } from 'zod';
 
 export const signupSchema = z.object({
   email: z
-    .string({ required_error: 'Email is required' })
+    .string({
+      error: (issue) => (issue.input === undefined ? 'Email is required' : 'Invalid email address'),
+    })
     .trim()
-    .email('Invalid email address')
     .max(255)
+    .email('Invalid email address')
     .transform((value) => value.toLowerCase()),
   password: z
-    .string({ required_error: 'Password is required' })
+    .string({
+      error: (issue) =>
+        issue.input === undefined ? 'Password is required' : 'Password must be a string',
+    })
     .min(8, 'Password must be at least 8 characters long')
     .max(128, 'Password must be at most 128 characters long'),
   username: z
@@ -23,17 +28,23 @@ export const signupSchema = z.object({
     .optional(),
   displayName: z.string().trim().min(1).max(80).optional(),
   name: z.string().trim().min(1).max(80).optional(),
-  role: z.string().trim().optional(),
+  role: z.string().trim().max(32).optional(),
 });
 
 export const loginSchema = z.object({
   email: z
-    .string({ required_error: 'Email is required' })
+    .string({
+      error: (issue) => (issue.input === undefined ? 'Email is required' : 'Invalid email address'),
+    })
     .trim()
+    .max(255)
     .email('Invalid email address')
     .transform((value) => value.toLowerCase()),
   password: z
-    .string({ required_error: 'Password is required' })
+    .string({
+      error: (issue) =>
+        issue.input === undefined ? 'Password is required' : 'Password must be a string',
+    })
     .min(1, 'Password is required')
     .max(128),
 });

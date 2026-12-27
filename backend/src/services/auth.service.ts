@@ -63,6 +63,7 @@ export function signAuthToken(user: { id: string; email: string; role: UserRole 
     },
     env.jwtSecret,
     {
+      algorithm: 'HS256',
       expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'],
     }
   );
@@ -74,7 +75,7 @@ export function signAuthToken(user: { id: string; email: string; role: UserRole 
 export function verifyAuthToken(token: string): JwtPayload {
   let decoded: unknown;
   try {
-    decoded = jwt.verify(token, env.jwtSecret);
+    decoded = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] });
   } catch {
     throw new AppError('Invalid or expired authentication token', 401, 'INVALID_AUTH_TOKEN');
   }

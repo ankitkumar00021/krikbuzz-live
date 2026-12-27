@@ -1,11 +1,21 @@
 import http from 'node:http';
 import { createApp } from './app';
 import { env } from './config/env';
-import { checkDatabaseConnection, disconnectDatabase } from './config/prisma';
+import {
+  checkDatabaseConnection,
+  disconnectDatabase,
+  waitForDatabaseConnection,
+} from './config/prisma';
 import { flushPendingCommentaryTasks } from './services/ai/commentary.service';
-import { startDemoSimulator, stopDemoSimulator } from './services/simulator.service';
+import {
+  isDemoSimulatorRunning,
+  startDemoSimulator,
+  stopDemoSimulator,
+} from './services/simulator.service';
 import { logger } from './utils/logger';
 import { attachWebSocketServer, closeWebSocketServer } from './ws';
+
+const SHUTDOWN_FORCE_EXIT_MS = 10_000;
 
 async function bootstrap(): Promise<void> {
   if (!env.hasExplicitJwtSecret && env.isDevelopment) {
@@ -14,33 +24,81 @@ async function bootstrap(): Promise<void> {
 
   const app = createApp();
   const server = http.createServer(app);
-  const wss = attachWebSocketServer(server);
+  // Keep alive slightly longer than typical Nginx 60s upstream timeout to avoid 502 race
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
-  const dbConnected = await checkDatabaseConnection();
+  const wss = attachWebSocketServer(server, {
+    maxConnections: env.ws.maxConnections,
+    maxConnectionsPerIp: env.ws.maxConnectionsPerIp,
+  });
+
+  const dbConnected = await waitForDatabaseConnection();
 
   server.listen(env.port, () => {
     logger.info('Krikbuzz Live backend server started', {
       port: env.port,
       nodeEnv: env.nodeEnv,
       corsOrigins: env.corsOrigins,
+      trustProxy: env.trustProxy,
     });
   });
+
+  let recoveryTimer: NodeJS.Timeout | null = null;
 
   if (dbConnected) {
     await startDemoSimulator();
   } else {
-    logger.warn('Demo simulator did not start because PostgreSQL is unavailable.');
+    logger.warn('Demo simulator waiting for PostgreSQL connectivity...');
+    recoveryTimer = setInterval(() => {
+      if (isDemoSimulatorRunning()) {
+        if (recoveryTimer) {
+          clearInterval(recoveryTimer);
+          recoveryTimer = null;
+        }
+        return;
+      }
+
+      void checkDatabaseConnection({ silent: true }).then((ok) => {
+        if (ok && !isDemoSimulatorRunning()) {
+          void startDemoSimulator().then(() => {
+            if (recoveryTimer) {
+              clearInterval(recoveryTimer);
+              recoveryTimer = null;
+            }
+          });
+        }
+      });
+    }, env.dbRetryDelayMs);
+    recoveryTimer.unref?.();
   }
 
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     logger.info('Shutdown signal received', { signal });
 
+    if (recoveryTimer) {
+      clearInterval(recoveryTimer);
+      recoveryTimer = null;
+    }
+
     stopDemoSimulator();
+
+    const forceTimer = setTimeout(() => {
+      logger.error('Graceful shutdown timed out; forcing process exit');
+      process.exit(1);
+    }, SHUTDOWN_FORCE_EXIT_MS);
+    forceTimer.unref?.();
 
     void closeWebSocketServer(wss)
       .then(() => flushPendingCommentaryTasks())
       .then(() => {
         server.close(async (err) => {
+          clearTimeout(forceTimer);
           if (err) {
             logger.error('Error closing HTTP server', { error: err.message });
             process.exit(1);

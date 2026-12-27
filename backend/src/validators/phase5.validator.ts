@@ -3,8 +3,8 @@ import { z } from 'zod';
 export const askMatchSchema = z.object({
   question: z
     .string({
-      required_error: 'question is required',
-      invalid_type_error: 'question must be a string',
+      error: (issue) =>
+        issue.input === undefined ? 'question is required' : 'question must be a string',
     })
     .trim()
     .min(2, 'question must be at least 2 characters long')
@@ -14,8 +14,7 @@ export const askMatchSchema = z.object({
 export const createChatMessageSchema = z.object({
   text: z
     .string({
-      required_error: 'text is required',
-      invalid_type_error: 'text must be a string',
+      error: (issue) => (issue.input === undefined ? 'text is required' : 'text must be a string'),
     })
     .trim()
     .min(1, 'Chat message cannot be empty')

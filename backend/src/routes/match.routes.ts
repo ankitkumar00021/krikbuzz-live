@@ -17,7 +17,7 @@ import {
   handleSubmitPrediction,
 } from '../controllers/prediction.controller';
 import { authenticate, requireRole } from '../middleware/auth';
-import { chatRateLimiter } from '../middleware/rateLimit';
+import { askRateLimiter, chatRateLimiter } from '../middleware/rateLimit';
 import { validateRequest } from '../middleware/validate';
 import {
   ballsQuerySchema,
@@ -63,6 +63,7 @@ matchRouter.get(
 );
 matchRouter.post(
   '/:id/ask',
+  askRateLimiter,
   validateRequest({ params: matchParamsSchema, body: askMatchSchema }),
   handleAskMatch
 );

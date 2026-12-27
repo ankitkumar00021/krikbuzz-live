@@ -1,5 +1,6 @@
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
+import { env } from '../config/env';
 import {
   matchEventBus,
   type BallBroadcastEvent,
@@ -17,14 +18,17 @@ import { parseWsSubscriptionUrl } from './subscription';
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_MAX_CONNECTIONS = 1000;
+const DEFAULT_MAX_CONNECTIONS_PER_IP = 200;
 const DEFAULT_MAX_PAYLOAD_BYTES = 16 * 1024;
 const DEFAULT_MAX_BUFFERED_BYTES = 1024 * 1024;
 
 export interface WebSocketServerOptions {
   heartbeatIntervalMs?: number;
   maxConnections?: number;
+  maxConnectionsPerIp?: number;
   maxPayloadBytes?: number;
   maxBufferedBytes?: number;
+  allowedOrigins?: readonly string[];
   eventBus?: MatchEventBus;
 }
 
@@ -89,8 +93,10 @@ export function attachWebSocketServer(
 ): WebSocketServer {
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
+  const maxConnectionsPerIp = options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP;
   const maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
   const maxBufferedBytes = options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES;
+  const allowedOrigins = options.allowedOrigins ?? env.corsOrigins;
   const eventBus = options.eventBus ?? matchEventBus;
 
   const wss = new WebSocketServer({
@@ -100,6 +106,18 @@ export function attachWebSocketServer(
   });
 
   const sessions = new Set<ClientSession>();
+  const connectionsByIp = new Map<string, number>();
+
+  const resolveClientIp = (request: { headers: Record<string, string | string[] | undefined>; socket: { remoteAddress?: string } }): string => {
+    if (env.trustProxy) {
+      const forwarded = request.headers['x-forwarded-for'];
+      const firstForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(',')[0];
+      if (firstForwarded && firstForwarded.trim()) {
+        return firstForwarded.trim();
+      }
+    }
+    return request.socket.remoteAddress ?? 'unknown';
+  };
 
   const heartbeatTimer = setInterval(() => {
     for (const session of [...sessions]) {
@@ -125,9 +143,32 @@ export function attachWebSocketServer(
   heartbeatTimer.unref?.();
 
   wss.on('connection', (socket, request) => {
+    const requestOrigin = request.headers.origin;
+    if (requestOrigin && !allowedOrigins.includes(requestOrigin)) {
+      logger.warn('Rejected WebSocket connection from disallowed Origin', { origin: requestOrigin });
+      sendErrorAndClose(socket, 4003, 'CORS_ORIGIN_DENIED', 'Origin is not allowed');
+      return;
+    }
+
     if (sessions.size >= maxConnections) {
       logger.warn('WebSocket connection limit reached', { maxConnections });
       sendErrorAndClose(socket, 4008, 'CONNECTION_LIMIT_REACHED', 'Server connection limit reached');
+      return;
+    }
+
+    const clientIp = resolveClientIp(request);
+    const activeForIp = connectionsByIp.get(clientIp) ?? 0;
+    if (activeForIp >= maxConnectionsPerIp) {
+      logger.warn('WebSocket per-IP connection limit reached', {
+        clientIp,
+        maxConnectionsPerIp,
+      });
+      sendErrorAndClose(
+        socket,
+        4008,
+        'IP_CONNECTION_LIMIT_REACHED',
+        'Too many concurrent WebSocket connections from this IP'
+      );
       return;
     }
 
@@ -138,6 +179,7 @@ export function attachWebSocketServer(
     }
 
     const { matchId, since } = parsed.value;
+    connectionsByIp.set(clientIp, activeForIp + 1);
 
     let phase: 'replaying' | 'live' | 'closed' = 'replaying';
     const isClosed = (): boolean => phase === 'closed';
@@ -162,6 +204,12 @@ export function attachWebSocketServer(
           unsubscribe = null;
         }
         sessions.delete(session);
+        const remaining = (connectionsByIp.get(clientIp) ?? 1) - 1;
+        if (remaining <= 0) {
+          connectionsByIp.delete(clientIp);
+        } else {
+          connectionsByIp.set(clientIp, remaining);
+        }
       },
     };
 
@@ -341,6 +389,17 @@ export function attachWebSocketServer(
 
     socket.on('pong', () => {
       session.isAlive = true;
+    });
+
+    socket.on('message', () => {
+      // WebSocket stream is strictly server-to-client; ignore client payloads and warn safely.
+      safeSendRaw(
+        JSON.stringify({
+          type: 'error',
+          code: 'READ_ONLY_STREAM',
+          message: 'WebSocket stream is read-only; publish chat via authenticated REST API',
+        })
+      );
     });
 
     socket.on('error', (error) => {

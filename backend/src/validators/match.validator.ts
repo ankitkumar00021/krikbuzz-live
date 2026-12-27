@@ -18,12 +18,13 @@ export const SIMULATION_OUTCOMES = [
 export type SimulationOutcome = (typeof SIMULATION_OUTCOMES)[number];
 
 export const matchParamsSchema = z.object({
-  id: z.string().trim().min(1, 'Match id is required'),
+  id: z.string().trim().min(1, 'Match id is required').max(64, 'Match id is too long'),
 });
 
 export const sinceQueryValueSchema = z
   .string()
   .trim()
+  .max(20, 'since must be a non-negative integer')
   .regex(/^\d+$/, 'since must be a non-negative integer')
   .transform((value) => Number(value))
   .refine(

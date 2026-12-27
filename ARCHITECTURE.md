@@ -1,45 +1,60 @@
-# Krikbuzz Live — Architecture (Phase 1 Foundation)
+# Krikbuzz Live — Production & Competition Architecture
 
 ## 1. System Overview
 
-Krikbuzz Live is structured as an **npm workspaces monorepo** under `krikbuzz-live/` with strict separation between the client SPA (`frontend/`) and the REST + WebSocket API server (`backend/`).
+Krikbuzz Live is an **npm workspaces monorepo** under `krikbuzz-live/` separating the React 19 SPA (`frontend/`) from the Express + WebSocket API (`backend/`), backed by PostgreSQL 16 + Prisma ORM.
 
 ```text
-[React + Vite Frontend :5173]
-        │
-        ├── HTTP/JSON (Axios + CORS) ──▶ [Express API :4000/api]
-        └── WebSocket (ws)           ──▶ [WS Server  :4000/ws]
-                                                │
-                                         [Prisma Client]
-                                                │
-                                          [PostgreSQL]
+                        ┌─────────────────────────────────────────┐
+                        │  Nginx Reverse Proxy / SPA (:8080/443)  │
+                        │  - Static Vite bundle + SPA fallback    │
+                        │  - /api/* -> http://backend:4000        │
+                        │  - /ws    -> ws://backend:4000 (Upgrade)│
+                        └───────────────┬─────────────────────────┘
+                                        │
+                        ┌───────────────▼─────────────────────────┐
+                        │    Express + WS Backend (:4000)         │
+                        │  - Security headers + strict CORS       │
+                        │  - JWT (HS256) + bcrypt + Zod           │
+                        │  - Sliding-window rate limiters         │
+                        │  - Singleton Demo Match Simulator       │
+                        │  - AI Commentary / Moderation / Ask QA  │
+                        └───────┬─────────────────────┬───────────┘
+                                │                     │ (optional Redis profile
+                        ┌───────▼───────┐     ┌───────▼───────┐  for multi-instance)
+                        │ PostgreSQL 16 │     │    Redis 7    │
+                        │ (Prisma ORM)  │     └───────────────┘
+                        └───────────────┘
 ```
 
-## 2. Backend Architecture (`backend/`)
+## 2. Backend Security & Configuration (`backend/`)
 
-- **Runtime & Language**: Node.js + Express + strict TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`, `noImplicitReturns: true`).
-- **Configuration (`src/config/env.ts`)**: Loads `.env` via `dotenv` and validates all environment variables at startup with `zod`. Fails fast on invalid types or missing production secrets (`JWT_SECRET`, `DATABASE_URL`).
-- **Logging (`src/utils/logger.ts`, `src/middleware/requestLogger.ts`)**: Structured JSON logger filtered by `LOG_LEVEL`, paired with request ID propagation (`x-request-id`) and latency tracking.
-- **CORS (`src/app.ts`)**: Explicit allowlist parsed from `CORS_ORIGIN`, supporting separate frontend/backend origins with credentials.
-- **Validation (`src/middleware/validate.ts`)**: Reusable Zod schema validator for `req.body`, `req.query`, and `req.params`.
-- **Error Handling (`src/middleware/errorHandler.ts`, `src/middleware/notFoundHandler.ts`, `src/utils/AppError.ts`)**: Centralized middleware translating `AppError`, `ZodError`, Prisma `PrismaClientKnownRequestError`, and malformed JSON errors into uniform JSON error payloads without leaking stack traces in production.
-- **WebSockets (`src/ws/index.ts`)**: `ws` `WebSocketServer` bound to the shared Node HTTP server at `/ws`, ready for Phase 2 live commentary and prediction broadcasts.
-- **Health Endpoint (`src/routes/health.routes.ts`)**: `GET /api/health` returning HTTP `200` with `{"status":"ok"}`.
+- **Environment Validation (`src/config/env.ts`)**: Fails fast at startup if `NODE_ENV=production` is missing `DATABASE_URL`, explicit valid `CORS_ORIGIN` (wildcards `*` rejected), or a non-placeholder `JWT_SECRET` (`>= 32` characters).
+- **HTTP Hardening (`src/app.ts`, `src/middleware/securityHeaders.ts`)**: Disables `x-powered-by`, enforces `100kb` request body limit, configures `TRUST_PROXY`, applies `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Content-Security-Policy`, and production `Strict-Transport-Security` over HTTPS.
+- **Authentication & RBAC (`src/services/auth.service.ts`, `src/middleware/auth.ts`)**: `bcrypt` password hashing, `HS256`-pinned JWT signing/verification, public signup restricted strictly to `FAN` (`403` on privilege escalation), `ADMIN`-only delivery simulation, and `FAN`-only predictions.
+- **Rate Limiting (`src/middleware/rateLimit.ts`)**: Bounded sliding-window limiters with stale-key pruning:
+  - Fan Chat (`POST /api/matches/:id/chat`): `5` requests per `10s` per authenticated `userId` (`429` + `Retry-After`).
+  - Auth endpoints (`POST /api/auth/signup`, `/login`): `AUTH_RATE_LIMIT_MAX` (`60` default) per `60s` per IP.
+  - Ask the Match (`POST /api/matches/:id/ask`): `ASK_RATE_LIMIT_MAX` (`40` default) per `60s` per IP.
+- **Readiness & Graceful Shutdown (`src/routes/health.routes.ts`, `src/server.ts`)**:
+  - `GET /api/health` returns `200 {"status":"ok"}`.
+  - `GET /api/ready` checks PostgreSQL (`SELECT 1`) and simulator status (`200` / `503`).
+  - Startup retries PostgreSQL connection cleanly (`DB_RETRY_ATTEMPTS`, `DB_RETRY_DELAY_MS`) and auto-recovers the demo simulator; `SIGINT`/`SIGTERM` stops the simulator, closes WebSockets, flushes pending async commentary tasks, closes HTTP keep-alives, and disconnects Prisma.
 
-## 3. Database Architecture (`backend/prisma/schema.prisma`)
+## 3. Real-Time WebSockets & Scalability Trade-offs
 
-PostgreSQL via Prisma ORM with five core domain models:
+- **Gapless Replay-to-Live (`src/ws/index.ts`, `src/events/matchEventBus.ts`)**: Clients subscribe to `MatchEventBus` **before** querying PostgreSQL `Ball` records (`seq > since`), buffering concurrent live events and reconciling any sequence gaps from PostgreSQL before entering live delivery.
+- **Security & Resource Bounds**: Validates browser `Origin` headers against `CORS_ORIGIN`, ignores/rejects client-sent event injection (`READ_ONLY_STREAM`), enforces `16KB` `maxPayload`, `1MB` backpressure termination, `30s` ping/pong heartbeats, total `WS_MAX_CONNECTIONS` (`1000`), and per-IP `WS_MAX_CONNECTIONS_PER_IP` (`200`).
+- **Single-Instance vs Multi-Instance (Redis)**:
+  - **Current single-instance architecture:** Uses `InMemoryMatchEventBus` and process-local sliding-window rate limiters, which is sufficient for single-VPS competition deployment with zero extra operational hops and sub-30ms WS fan-out latency.
+  - **Multi-instance scaling path:** `MatchEventBus` is already behind an interface (`publishBall`, `publishCommentary`, `publishChat`, `subscribeMatchStream`), and `docker-compose.prod.yml` includes an optional `redis` profile (`redis:7-alpine`). Scaling beyond one backend replica requires replacing `InMemoryMatchEventBus` with a Redis Pub/Sub adapter, moving `createSlidingWindowRateLimiter` counters to Redis (`INCR`/`ZSET`), and running the demo simulator as a dedicated single worker or PostgreSQL advisory-lock leader.
 
-| Model | Purpose | Key Constraints & Indexes |
-| --- | --- | --- |
-| `User` | Accounts, roles (`USER`, `SCORER`, `ADMIN`), bcrypt password hashes | Unique `email`, `username`; indexes on `role`, `createdAt` |
-| `Match` | Cricket fixtures, format (`T20`, `ODI`, `TEST`, `T10`), live scores, status | Optional unique `externalId`; indexes on `(status, scheduledAt)`, `format` |
-| `Ball` | Ball-by-ball deliveries, extras, wickets, commentary, running totals | Unique `(matchId, innings, overNumber, ballNumber, sequence)`; indexes on `(matchId, innings, overNumber)`, `(matchId, createdAt)` |
-| `Prediction` | User wagers and AI model predictions (`WIN_PROBABILITY`, etc.) | Unique `(matchId, userId, type, targetOver)`; indexes on `(matchId, type, status)`, `(userId, createdAt)` |
-| `ChatMessage` | Per-match live chat messages with moderation/pin flags | Indexes on `(matchId, createdAt)`, `(userId, createdAt)` |
+## 4. Database & Data Integrity (`backend/prisma/schema.prisma`)
 
-## 4. Frontend Architecture (`frontend/`)
+- Transactional `Match` row locking (`SELECT ... FOR UPDATE`) serializes `recordBallTransaction` and `submitOverPrediction` in identical lock order, preventing deadlocks, sequence gaps (`@@unique([matchId, sequence])`), and race conditions between over-start deliveries and predictions.
+- `Prediction` enforces `@@unique([matchId, cycle, userId, type, innings, targetOver])` and awards points (`10` exact, `3` adjacent, `0` incorrect) only after over completion inside the ball commit transaction.
 
-- **Stack**: React 19, Vite, strict TypeScript, Tailwind CSS v4 (`@tailwindcss/vite`), React Router v7, Lucide React, and Axios.
-- **API Integration (`src/services/api.ts`)**: Centralized Axios instance configured via `VITE_API_BASE_URL` with credentials enabled.
-- **Phase 1 Scope**: Minimal `FoundationStatusPage` verifying connectivity with `GET /api/health`. Domain UI screens are deferred to subsequent phases.
+## 5. Production Deployment (`docker-compose.prod.yml`)
+
+- **`backend/Dockerfile`**: Multi-stage Node 20 Alpine build with `migrator` target (`prisma migrate deploy`) and minimal non-root `runner` (`USER node`) excluding Prisma CLI devDependencies.
+- **`frontend/Dockerfile` + `frontend/nginx.conf`**: Multi-stage Vite build defaulting to same-origin `/api` and `/ws` in production builds (`import.meta.env.PROD`), served by unprivileged `nginx:1.27-alpine` (`USER nginx`, port `8080`) proxying `/api/` and `/ws` to `backend:4000`.

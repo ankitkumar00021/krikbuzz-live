@@ -11,6 +11,9 @@ const DEFAULT_WS_BASE_URL = (() => {
   const envUrl = import.meta.env.VITE_WS_URL;
   if (envUrl) return envUrl;
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (import.meta.env.PROD) {
+    return `${protocol}//${window.location.host}/ws`;
+  }
   return `${protocol}//localhost:4000/ws`;
 })();
 

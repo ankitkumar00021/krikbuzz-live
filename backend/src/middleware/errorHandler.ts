@@ -42,7 +42,9 @@ export function errorHandler(
       statusCode = 409;
       code = 'CONFLICT';
       message = 'A record with the same unique value already exists';
-      details = err.meta;
+      if (!env.isProduction) {
+        details = err.meta;
+      }
     } else if (err.code === 'P2025') {
       statusCode = 404;
       code = 'NOT_FOUND';
@@ -56,6 +58,15 @@ export function errorHandler(
     statusCode = 400;
     code = 'INVALID_JSON';
     message = 'Malformed JSON request body';
+  } else if (
+    err instanceof Error &&
+    ((err as { type?: string }).type === 'entity.too.large' ||
+      (err as { statusCode?: number; status?: number }).statusCode === 413 ||
+      (err as { status?: number }).status === 413)
+  ) {
+    statusCode = 413;
+    code = 'PAYLOAD_TOO_LARGE';
+    message = 'Request payload exceeds allowed size limit';
   } else if (err instanceof Error) {
     if (!env.isProduction) {
       message = err.message;
